@@ -31,6 +31,11 @@
 #define RINGMECH_TIME_BEGIN_DEFAULT 9
 #define RINGMECH_TIME_END_DEFAULT   18
 
+// Глобальный busy: срок аренды и интервал повтора запуска боя в минуту 0.
+#define RINGMECH_BUSY_OWNER         "ring"
+#define RINGMECH_BUSY_LEASE_MS      60000UL
+#define RINGMECH_BUSY_RETRY_MS      1000UL
+
 #define CONFIG_FILE_RINGMECH    "/config_ring-mech.json"
 
 #define SENS_TRIGGERED  (digitalRead(RINGMECH_SENS) == LOW)

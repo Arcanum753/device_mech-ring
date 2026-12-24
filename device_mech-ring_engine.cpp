@@ -9,6 +9,7 @@
 #include "core_terminal/core_terminal.h"
 #include "core_terminal/ErriezSerialTerminal.h"
 #include "core_led/core_led.h"
+#include "core_state/core_state.h"
 
 #if defined(ESP8266)
 #include <avr/pgmspace.h>
@@ -36,6 +37,52 @@ void CLASS_DEVICE_RINGMECH::ledMacrosRingMechError() {
 }
 
 // ============================================================
+// Глобальный busy: аренда на время работы механизма
+// ============================================================
+bool CLASS_DEVICE_RINGMECH::RingLeaseAcquire() {
+    if (device_mech_ring._ringSessionActive) { return true; }
+    if (!core_state.busyAcquire(RINGMECH_BUSY_OWNER, RINGMECH_BUSY_LEASE_MS)) { return false; }
+    device_mech_ring._ringSessionActive = true;
+    return true;
+}
+
+void CLASS_DEVICE_RINGMECH::RingLeaseRelease() {
+    if (!device_mech_ring._ringSessionActive) { return; }
+    device_mech_ring._ringSessionActive = false;
+    device_mech_ring._ringRetryPending = false;
+    core_state.busyRelease(RINGMECH_BUSY_OWNER);
+}
+
+// Принудительная остановка текущей сессии механизма (сброс, уход из WORK).
+void CLASS_DEVICE_RINGMECH::RingStopAndRelease() {
+    device_mech_ring._mechControlSteps = 0;
+    device_mech_ring._mechTurnTarget = 0;
+    device_mech_ring._ringStatus = RING_STATUS_IDLE;
+    device_mech_ring._ringRetryPending = false;
+    device_mech_ring._ringHomePending = false;
+    GoToTaskAfterStepRing = Idle_task;
+    RingLeaseRelease();
+}
+
+bool CLASS_DEVICE_RINGMECH::RingManualAcquire() {
+    if (device_mech_ring._ringSessionActive) { return false; }
+    if (device_mech_ring._ringStatus == RING_STATUS_HOMING
+        || device_mech_ring._ringStatus == RING_STATUS_COUNTING
+        || device_mech_ring._ringStatus == RING_STATUS_TURN) {
+        return false;
+    }
+    if (!RingLeaseAcquire()) { return false; }
+    device_mech_ring._ringHomePending = false;
+    device_mech_ring._ringRetryPending = false;
+    device_mech_ring._ringStatus = RING_STATUS_IDLE;
+    return true;
+}
+
+String CLASS_DEVICE_RINGMECH::RingBusyText() {
+    return core_state.busyErrorText();
+}
+
+// ============================================================
 // Время из источника
 // ============================================================
 time_t CLASS_DEVICE_RINGMECH::getCurrentTime() {
@@ -59,6 +106,9 @@ void CLASS_DEVICE_RINGMECH::MechInitGPIOs() {
 // Генератор шага A4988
 // ============================================================
 void CLASS_DEVICE_RINGMECH::MechMoveStepDown() {
+    if (device_mech_ring._ringSessionActive) {
+        core_state.busyRenew(RINGMECH_BUSY_OWNER);
+    }
     digitalWrite(RINGMECH_STEP, HIGH);
     uint32_t stepDelayMs = step_time;
 
@@ -130,6 +180,9 @@ void CLASS_DEVICE_RINGMECH::MechHomeEndOk() {
 
     if (device_mech_ring._config.enable_status == RING_MODE_WORK) {
         if (device_mech_ring._config.stepsPerRevolution == 0) { SetTask(MechCountStepsSetup); }
+        if (device_mech_ring._config.stepsPerRevolution != 0) { RingLeaseRelease(); }
+    } else {
+        RingLeaseRelease();
     }
     DEBUGRINGMECH("MechHome: done, sensor found\r\n");
 }
@@ -143,6 +196,7 @@ void CLASS_DEVICE_RINGMECH::MechHomeEndFail() {
     device_mech_ring._sensorState = digitalRead(RINGMECH_SENS);
     DEBUGRINGMECH("MechHome: RING_ERROR_NO_MECH (%d steps)\r\n", device_mech_ring._mechControlSteps);
     device_mech_ring._mechControlSteps = 0;
+    RingLeaseRelease();
 }
 
 // ============================================================
@@ -186,7 +240,7 @@ void CLASS_DEVICE_RINGMECH::MechCountStepsOk() {
     device_mech_ring._mechControlSteps = 0;
     DEBUGRINGMECH("MechCountSteps: %d steps\r\n", device_mech_ring._config.stepsPerRevolution);
     device_mech_ring._ringStatus = RING_STATUS_IDLE;
-    
+    RingLeaseRelease();
 }
 
 void CLASS_DEVICE_RINGMECH::MechCountStepsFail() {
@@ -198,6 +252,7 @@ void CLASS_DEVICE_RINGMECH::MechCountStepsFail() {
     digitalWrite(RINGMECH_EN, HIGH);
     device_mech_ring._sensorState = digitalRead(RINGMECH_SENS);
     digitalWrite(RINGMECH_SENS_LED, LOW);
+    RingLeaseRelease();
 }
 
 // ============================================================
@@ -207,6 +262,9 @@ void CLASS_DEVICE_RINGMECH::MechCountStepsFail() {
 void CLASS_DEVICE_RINGMECH::MechTurnNCount() {
     if (device_mech_ring._ringStatus != RING_STATUS_IDLE ) { return; }
     if (device_mech_ring._mechTurnTarget == 0) { return; }
+    if (device_mech_ring._ringSessionActive) {
+        core_state.busyRenew(RINGMECH_BUSY_OWNER);
+    }
     DEBUGRINGMECH("MechTurn: %d \r\n", device_mech_ring._mechTurnTarget);
     SetTask(MechTurnNSetup);
     device_mech_ring._mechTurnTarget --;
@@ -226,6 +284,9 @@ void CLASS_DEVICE_RINGMECH::MechTurnNSetup() {
 
 void CLASS_DEVICE_RINGMECH::MechTurnNTask() {
     if (device_mech_ring._ringStatus != RING_STATUS_TURN) { return; }
+    if (device_mech_ring._ringSessionActive) {
+        core_state.busyRenew(RINGMECH_BUSY_OWNER);
+    }
 
     // Светодиод сенсоров общий с часовым механизмом (GPIO 27).
     // Включаем на каждой итерации, чтобы он не был сброшен логикой часов.
@@ -238,6 +299,9 @@ void CLASS_DEVICE_RINGMECH::MechTurnNTask() {
     GoToTaskAfterStepRing = MechTurnNTask;
 
     if ( device_mech_ring._mechControlSteps == device_mech_ring._config.firstPosition  ) { 
+        if (device_mech_ring._ringSessionActive) {
+            core_state.busyRenew(RINGMECH_BUSY_OWNER);
+        }
         SetTimerTask(MechMoveStepDown, device_mech_ring._config.ringPauseOne); 
     }
     else { SetTask(MechMoveStepDown); }
@@ -251,6 +315,13 @@ void CLASS_DEVICE_RINGMECH::MechTurnNEndOk() {
     GoToTaskAfterStepRing = Idle_task;
     device_mech_ring._mechControlSteps = 0;
     device_mech_ring._ringStatus = RING_STATUS_IDLE;
+    if (device_mech_ring._mechTurnTarget == 0) {
+        RingLeaseRelease();
+        return;
+    }
+    if (device_mech_ring._ringSessionActive) {
+        core_state.busyRenew(RINGMECH_BUSY_OWNER);
+    }
     SetTimerTask(MechTurnNCount, device_mech_ring._config.ringPauseTwo);
 }
 
@@ -263,6 +334,7 @@ void CLASS_DEVICE_RINGMECH::MechTurnNEndFail() {
     device_mech_ring._mechControlSteps = 0;
     device_mech_ring._ringStatus = RING_ERROR_NO_MECH;
     ledMacrosRingMechError();
+    RingLeaseRelease();
 }
 
 // ============================================================
@@ -271,6 +343,8 @@ void CLASS_DEVICE_RINGMECH::MechTurnNEndFail() {
 void CLASS_DEVICE_RINGMECH::RingPollTask() {
     SetTimerTask(RingPollTask, device_mech_ring._config.pollInterval * 1000UL);
     if (device_mech_ring._config.enable_status != RING_MODE_WORK) { return; }
+    if (device_mech_ring._ringHomePending) { return; }
+    if (device_mech_ring._ringSessionActive) { return; }
     if (device_mech_ring._ringStatus != RING_STATUS_IDLE) { return; }
 
     time_t t = device_mech_ring.getCurrentTime();
@@ -283,13 +357,71 @@ void CLASS_DEVICE_RINGMECH::RingPollTask() {
 
     if (timeNowHour < hourBegin || timeNowHour > hourEnd) { return; } // мы НЕ в рабочем диапазоне
     if (device_mech_ring._timeHourPrev == timeNowHour){ return; } // час новый.
-    if ( timeNowMin == 0  ){ // в начале часа, ноль минут.
-       
-            device_mech_ring._timeHourPrev = timeNowHour;
-            device_mech_ring.CheckTime(timeNowHour);
-            SetTask(MechTurnNCount);
-        
+    if (timeNowMin != 0) { return; }
+
+    // В начале часа: час помечаем только после фактического получения аренды.
+    if (!RingLeaseAcquire()) {
+        if (!device_mech_ring._ringRetryPending) {
+            device_mech_ring._ringRetryPending = true;
+            SetTimerTask(RingBusyRetryTask, RINGMECH_BUSY_RETRY_MS);
+        }
+        DEBUGRINGMECH("minute 0 busy: %s\r\n", RingBusyText().c_str());
+        return;
     }
+    RingStrikeStart(timeNowHour);
+}
+
+void CLASS_DEVICE_RINGMECH::RingBusyRetryTask() {
+    if (!device_mech_ring._ringRetryPending) { return; }
+    device_mech_ring._ringRetryPending = false;
+    if (device_mech_ring._config.enable_status != RING_MODE_WORK) { return; }
+    if (device_mech_ring._ringHomePending) { return; }
+    if (device_mech_ring._ringSessionActive) { return; }
+    if (device_mech_ring._ringStatus != RING_STATUS_IDLE) { return; }
+
+    time_t t = device_mech_ring.getCurrentTime();
+    if (t == 0) { return; }
+    uint8_t hourBegin = device_mech_ring._config.time_begin;
+    uint8_t hourEnd = device_mech_ring._config.time_end;
+    uint8_t timeNowHour = (uint8_t)hour(t);
+    uint8_t timeNowMin = (uint8_t)minute(t);
+
+    if (timeNowHour < hourBegin || timeNowHour > hourEnd) { return; }
+    if (device_mech_ring._timeHourPrev == timeNowHour) { return; }
+    if (timeNowMin != 0) { return; } // минута 0 закончилась — час пропускается
+
+    if (!RingLeaseAcquire()) {
+        device_mech_ring._ringRetryPending = true;
+        SetTimerTask(RingBusyRetryTask, RINGMECH_BUSY_RETRY_MS);
+        return;
+    }
+    RingStrikeStart(timeNowHour);
+}
+
+void CLASS_DEVICE_RINGMECH::RingStrikeStart(uint8_t hourNow) {
+    device_mech_ring._timeHourPrev = hourNow;
+    device_mech_ring.CheckTime(hourNow);
+    if (device_mech_ring._mechTurnTarget == 0) {
+        RingLeaseRelease();
+        return;
+    }
+    DEBUGRINGMECH("strike hour %u: %u turns\r\n", (unsigned)hourNow,
+                  (unsigned)device_mech_ring._mechTurnTarget);
+    SetTask(MechTurnNCount);
+}
+
+void CLASS_DEVICE_RINGMECH::RingHomeRetryTask() {
+    if (!device_mech_ring._ringHomePending) { return; }
+    if (device_mech_ring._config.enable_status != RING_MODE_WORK) {
+        device_mech_ring._ringHomePending = false;
+        return;
+    }
+    if (!RingLeaseAcquire()) {
+        SetTimerTask(RingHomeRetryTask, RINGMECH_BUSY_RETRY_MS);
+        return;
+    }
+    device_mech_ring._ringHomePending = false;
+    SetTask(MechHomeSetup);
 }
 
 void CLASS_DEVICE_RINGMECH::CheckTime (uint8_t _inH)	{
@@ -308,21 +440,45 @@ void CLASS_DEVICE_RINGMECH::cmdEn() {
 }
 
 void CLASS_DEVICE_RINGMECH::cmdSens() { DBG_MOD("[D_CLOCKRING] ", "SENS=%d\r\n", digitalRead(RINGMECH_SENS)); }
-void CLASS_DEVICE_RINGMECH::cmdHome() { SetTask(MechHomeSetup); }
-void CLASS_DEVICE_RINGMECH::cmdCount() { SetTask(MechCountStepsSetup); }
+void CLASS_DEVICE_RINGMECH::cmdHome() {
+    if (!RingManualAcquire()) {
+        Serial.println(RingBusyText());
+        return;
+    }
+    SetTask(MechHomeSetup);
+}
+void CLASS_DEVICE_RINGMECH::cmdCount() {
+    if (!RingManualAcquire()) {
+        Serial.println(RingBusyText());
+        return;
+    }
+    SetTask(MechCountStepsSetup);
+}
 void CLASS_DEVICE_RINGMECH::cmdSave() { device_mech_ring.saveConfig(); }
 
 void CLASS_DEVICE_RINGMECH::cmdTurn() {
-    if (device_mech_ring._mechTurnTarget != 0) { DBG_MOD("[D_CLOCKRING] ", "Busy: previous r-turn still running\r\n"); return; }
+    if (device_mech_ring._mechTurnTarget != 0
+        || device_mech_ring._ringStatus == RING_STATUS_HOMING
+        || device_mech_ring._ringStatus == RING_STATUS_COUNTING
+        || device_mech_ring._ringStatus == RING_STATUS_TURN) {
+        Serial.println(RingBusyText());
+        return;
+    }
     if (device_mech_ring._config.enable_status == RING_MODE_WORK) { DBG_MOD("[D_CLOCKRING] ", "Blocked: WORK mode\r\n"); return; }
     char *arg = term.getNext();
     if (arg == NULL) { DBG_MOD("[D_CLOCKRING] ", "Usage: ring trn <N>\r\n"); return; }
-    device_mech_ring._mechTurnTarget = (uint16_t)atoi(arg);
-    if (device_mech_ring._mechTurnTarget == 0) return;
+    uint16_t count = (uint16_t)atoi(arg);
+    if (count == 0) { return; }
+    if (!RingManualAcquire()) {
+        Serial.println(RingBusyText());
+        return;
+    }
+    device_mech_ring._mechTurnTarget = count;
     SetTask(MechTurnNCount);
 }
 
 void CLASS_DEVICE_RINGMECH::cmdMode() {
+    uint8_t oldMode = device_mech_ring._config.enable_status;
     char *arg = term.getNext();
     if (arg == NULL) { device_mech_ring._config.enable_status = !device_mech_ring._config.enable_status; } 
     else {
@@ -330,6 +486,10 @@ void CLASS_DEVICE_RINGMECH::cmdMode() {
         if (s == "dbg" || s == "debug")       { device_mech_ring._config.enable_status = RING_MODE_DEBUG; }
         else if (s == "work")                 { device_mech_ring._config.enable_status = RING_MODE_WORK; }
         else { DBG_MOD("[D_CLOCKRING] ", "Usage: ring mode [dbg|work]\r\n"); return; }
+    }
+    // Уход из WORK останавливает активную сессию и освобождает глобальный busy.
+    if (oldMode == RING_MODE_WORK && device_mech_ring._config.enable_status != RING_MODE_WORK) {
+        RingStopAndRelease();
     }
     DBG_MOD("[D_CLOCKRING] ", "Mode: %s\r\n", device_mech_ring._config.enable_status == RING_MODE_WORK ? "WORK" : "DEBUG");
 }
@@ -398,20 +558,30 @@ void CLASS_DEVICE_RINGMECH::cmdSensWeb(AsyncWebServerRequest *request) {
 
 void CLASS_DEVICE_RINGMECH::cmdHomeWeb(AsyncWebServerRequest *request) {
     if (device_mech_ring._config.enable_status == RING_MODE_WORK) { request->send(403, "application/json", "{\"error\":\"Blocked: WORK mode\"}"); return; }
+    if (!RingManualAcquire()) { request->send(409, "text/plain", RingBusyText()); return; }
     SetTask(MechHomeSetup);
     request->send(200, "application/json", "{\"ok\":true}");
 }
 void CLASS_DEVICE_RINGMECH::cmdCountWeb(AsyncWebServerRequest *request) {
     if (device_mech_ring._config.enable_status == RING_MODE_WORK) { request->send(403, "application/json", "{\"error\":\"Blocked: WORK mode\"}"); return; }
+    if (!RingManualAcquire()) { request->send(409, "text/plain", RingBusyText()); return; }
     SetTask(MechCountStepsSetup);
     request->send(200, "application/json", "{\"ok\":true}");
 }
 void CLASS_DEVICE_RINGMECH::cmdTurnWeb(AsyncWebServerRequest *request) {
     if (device_mech_ring._config.enable_status == RING_MODE_WORK) { request->send(403, "application/json", "{\"error\":\"Blocked: WORK mode\"}"); return; }
     if (!request->hasArg("count")) { request->send(400, "application/json", "{\"error\":\"Missing count\"}"); return; }
-    if (device_mech_ring._mechTurnTarget != 0) { request->send(429, "application/json", "{\"error\":\"Busy\"}"); return; }
-    device_mech_ring._mechTurnTarget = (uint16_t)request->arg("count").toInt();
-    if (device_mech_ring._mechTurnTarget == 0) { request->send(200, "application/json", "{\"ok\":true}"); return; }
+    if (device_mech_ring._mechTurnTarget != 0
+        || device_mech_ring._ringStatus == RING_STATUS_HOMING
+        || device_mech_ring._ringStatus == RING_STATUS_COUNTING
+        || device_mech_ring._ringStatus == RING_STATUS_TURN) {
+        request->send(409, "text/plain", RingBusyText());
+        return;
+    }
+    uint16_t count = (uint16_t)request->arg("count").toInt();
+    if (count == 0) { request->send(200, "application/json", "{\"ok\":true}"); return; }
+    if (!RingManualAcquire()) { request->send(409, "text/plain", RingBusyText()); return; }
+    device_mech_ring._mechTurnTarget = count;
     SetTask(MechTurnNCount);
     request->send(200, "application/json", "{\"ok\":true}");
 }
@@ -434,9 +604,7 @@ void CLASS_DEVICE_RINGMECH::cmdStatusWeb(AsyncWebServerRequest *request) {
 }
 
 void CLASS_DEVICE_RINGMECH::cmdResetWeb(AsyncWebServerRequest *request) {
-    device_mech_ring._mechControlSteps = 0;
-    device_mech_ring._mechTurnTarget = 0;
-    device_mech_ring._ringStatus = RING_STATUS_IDLE;
+    RingStopAndRelease();
     ledClearState(LED_PRIO_DEV);
     request->send(200, "application/json", "{\"ok\":true}");
 }

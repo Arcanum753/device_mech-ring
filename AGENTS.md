@@ -16,7 +16,7 @@
 - **Env:** `esp32_clock-mech_ring` (extends `env:esp32`); `src_filter` включает `module_udp`, `module_otaclient`, `device_clock-mech`, `module_ds3231`, `device_mech-ring`
 - **Только для платформы:** ESP32
 - **Зависит от модулей:** `module_udp`, `module_otaclient`, `module_ds3231`, `device_clock-mech`
-- **Зависит от ядра:** `core_web`, `core_sys`, `core_json`, `core_led`
+- **Зависит от ядра:** `core_web`, `core_sys`, `core_json`, `core_led`, `core_state`
 
 ## Назначение
 
@@ -33,6 +33,12 @@
 - FR-RINGMECH-5: Датчик `SENS=32` (`INPUT_PULLUP`, срабатывание по LOW), подсветка `SENS_LED=27`, STEP=17, EN=16.
 - FR-RINGMECH-6: Требует наличия `device_clock-mech` в сборке.
 - FR-RINGMECH-7: Сохранение конфига — web `handleSave` и терминал `ring save`; bus-функции `save` нет.
+- FR-RINGMECH-8: Глобальный `busy`: часовая сессия боя держит аренду `ring` (60 с, продление
+  по ходу) весь бой, включая паузы между ударами; при занятости в минуту 0 запуск
+  откладывается с повтором ~1 с, по выходу из минуты 0 час пропускается без пометки.
+  Освобождение — после последнего удара, ошибки, сброса, отключения режима или ухода
+  WORK→DEBUG (`RingStopAndRelease()`). Ручные движения (`home/cnt/trn`) берут `ring` или
+  отказывают `Busy: <owner>`; из `RING_ERROR_NO_MECH` разрешены через `RingManualAcquire()`.
 
 ## Аппаратные интерфейсы
 

@@ -91,6 +91,14 @@ private:
     static void MechTurnNEndFail();
 
     static void RingPollTask();
+    static void RingBusyRetryTask();
+    static void RingHomeRetryTask();
+    static bool RingLeaseAcquire();
+    static void RingLeaseRelease();
+    static void RingStopAndRelease();
+    static bool RingManualAcquire();
+    static String RingBusyText();
+    static void RingStrikeStart(uint8_t hourNow);
 
 protected:
     fs::LittleFSFS*     _fs;
@@ -102,6 +110,9 @@ protected:
     uint8_t             _timeHourReal;
     uint8_t             _timeHourPrev;
     uint8_t             _timeMinReal;
+    bool                _ringSessionActive;
+    bool                _ringRetryPending;
+    bool                _ringHomePending;
 };
 
 extern CLASS_DEVICE_RINGMECH device_mech_ring;

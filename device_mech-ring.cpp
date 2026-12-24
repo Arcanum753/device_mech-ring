@@ -12,6 +12,7 @@
 #include "core_terminal/core_terminal.h"
 #include "core_terminal/ErriezSerialTerminal.h"
 #include "core_led/core_led.h"
+#include "core_state/core_state.h"
 
 CLASS_DEVICE_RINGMECH device_mech_ring;
 void CLASS_DEVICE_RINGMECH::setFs(fs::LittleFSFS* fs)  {   _fs = fs;   }
@@ -27,6 +28,9 @@ void CLASS_DEVICE_RINGMECH::begin() {
     ledClearState(LED_PRIO_DEV); // сброс моргания ошибки устройства
     _sensorState = digitalRead(RINGMECH_SENS);
     _timeHourPrev = 0xFF;
+    _ringSessionActive = false;
+    _ringRetryPending = false;
+    _ringHomePending = false;
 
     defaultConfig();
     if (loadConfig() == false) { saveConfig(); }
@@ -34,7 +38,14 @@ void CLASS_DEVICE_RINGMECH::begin() {
     ringMechTerminalRegister();
     MechInitGPIOs();
 
-    if (_config.enable_status == RING_MODE_WORK) { SetTask(MechHomeSetup); }
+    if (_config.enable_status == RING_MODE_WORK) {
+        if (RingLeaseAcquire()) {
+            SetTask(MechHomeSetup);
+        } else {
+            _ringHomePending = true;
+            SetTimerTask(RingHomeRetryTask, RINGMECH_BUSY_RETRY_MS);
+        }
+    }
     SetTask(RingPollTask);
 }
 
@@ -106,6 +117,7 @@ void CLASS_DEVICE_RINGMECH::handleInfo_ring(AsyncWebServerRequest *request) {
 void CLASS_DEVICE_RINGMECH::handleSave(AsyncWebServerRequest *request) {
     DEBUGRINGMECH("%s\r\n", __FUNCTION__);
 
+    uint8_t oldMode = _config.enable_status;
     if (request->args() > 0) {
         for (uint8_t i = 0; i < request->args(); i++) {
             String name = request->argName(i);
@@ -128,6 +140,10 @@ void CLASS_DEVICE_RINGMECH::handleSave(AsyncWebServerRequest *request) {
                 if (_config.time_begin == 0 && v == 0) { _config.time_end = 0; }
                 else if (v >= _config.time_begin) _config.time_end = v;
             }
+        }
+        // Уход из WORK останавливает активную сессию и освобождает глобальный busy.
+        if (oldMode == RING_MODE_WORK && _config.enable_status != RING_MODE_WORK) {
+            RingStopAndRelease();
         }
         saveConfig();
         request->send(200, "text/plain", "OK");
